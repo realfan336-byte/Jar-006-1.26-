@@ -1,0 +1,222 @@
+name: Build Fabric Mod
+
+# Works with old and new Fabric projects: Java 17 / 21 / 25 and the Gradle version are picked automatically.
+# Override: add  java_version=NN  to gradle.properties.
+
+# Put ANY mod zip (or an unzipped project) in the repo root.
+# Push it -> Actions builds the jar automatically.
+# Or: Actions -> Build Fabric Mod -> Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_name:
+        description: "Zip name in repo root (empty = newest zip)"
+        required: false
+        default: ""
+  push:
+    paths:
+      - "*.zip"
+      - "build.gradle"
+      - "build.gradle.kts"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find project and pick Java and Gradle
+        id: detect
+        shell: bash
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip_name }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          WORK="$RUNNER_TEMP/mod-src"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          ZIP=""
+          if [[ -n "${ZIP_INPUT:-}" ]]; then
+            ZIP="$ZIP_INPUT"
+          else
+            best=0
+            for f in *.zip; do
+              [[ -f "$f" ]] || continue
+              t="$(git log -1 --format=%ct -- "$f" 2>/dev/null || echo 0)"
+              t="${t:-0}"
+              if (( t >= best )); then
+                best=$t
+                ZIP="$f"
+              fi
+            done
+          fi
+
+          if [[ -n "$ZIP" ]]; then
+            if [[ ! -f "$ZIP" ]]; then
+              echo "::error::Zip '$ZIP' not found in repo root."
+              ls -la
+              exit 1
+            fi
+            echo "Using zip: $ZIP"
+            unzip -q "$ZIP" -d "$WORK"
+            SEARCH="$WORK"
+          elif [[ -f build.gradle || -f build.gradle.kts ]]; then
+            echo "No zip found, using project in repo root."
+            SEARCH="$GITHUB_WORKSPACE"
+          else
+            echo "::error::No zip and no build.gradle in the repo root."
+            ls -la
+            exit 1
+          fi
+
+          BUILD_FILE="$(find "$SEARCH" -maxdepth 4 -type f \( -name build.gradle -o -name build.gradle.kts \) ! -path '*/.git/*' ! -path '*/__MACOSX/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)"
+          if [[ -z "$BUILD_FILE" ]]; then
+            echo "::error::No build.gradle found inside the zip."
+            find "$SEARCH" -maxdepth 3 | head -50
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$BUILD_FILE")"
+          echo "Project folder: $PROJECT_DIR"
+
+          # Java version: gradle.properties override > Minecraft version
+          MC=""
+          JV=""
+          if [[ -f "$PROJECT_DIR/gradle.properties" ]]; then
+            MC="$(grep -E '^minecraft_version' "$PROJECT_DIR/gradle.properties" | head -1 | cut -d= -f2 | tr -d ' \r' || true)"
+            JV="$(grep -E '^java_version' "$PROJECT_DIR/gradle.properties" | head -1 | cut -d= -f2 | tr -d ' \r' || true)"
+          fi
+          JAVA=21
+          MA=0
+          if [[ "$MC" =~ ^([0-9]+)w[0-9]+ ]]; then
+            # weekly snapshot like 26w14a
+            MA="${BASH_REMATCH[1]}"
+            if (( MA >= 26 )); then JAVA=25; else JAVA=21; fi
+          elif [[ "$MC" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]; then
+            MA="${BASH_REMATCH[1]}"
+            MI="${BASH_REMATCH[2]}"
+            PA="${BASH_REMATCH[4]:-0}"
+            if (( MA >= 26 )); then
+              JAVA=25
+            elif (( MI > 20 || (MI == 20 && PA >= 5) )); then
+              JAVA=21
+            else
+              JAVA=17
+            fi
+          fi
+          if [[ "$JV" =~ ^[0-9]+$ ]]; then
+            JAVA="$JV"
+          fi
+
+          # Gradle: the project's wrapper wins. Without one: 8.12 for 1.x Minecraft, newest Gradle for 26.x and later.
+          GRADLE="8.12"
+          if (( MA >= 26 )); then
+            GRADLE="current"
+          fi
+          WP="$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties"
+          WRAPPER=false
+          if [[ -f "$PROJECT_DIR/gradlew" && -f "$WP" ]]; then
+            WRAPPER=true
+            GRADLE="wrapper"
+          elif [[ -f "$WP" ]]; then
+            # no gradlew script, but the project names its Gradle version: use exactly that one
+            G="$(sed -nE 's/.*gradle-([0-9][0-9.]*)-(bin|all)\.zip.*/\1/p' "$WP" | head -1)"
+            if [[ -n "$G" ]]; then
+              GRADLE="$G"
+            fi
+          fi
+
+          echo "Minecraft: ${MC:-unknown} | Java: $JAVA | Gradle: $GRADLE"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "java=$JAVA" >> "$GITHUB_OUTPUT"
+          echo "gradle=$GRADLE" >> "$GITHUB_OUTPUT"
+          echo "wrapper=$WRAPPER" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.detect.outputs.java }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.detect.outputs.gradle }}
+
+      - name: Build mod
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.detect.outputs.project_dir }}
+          WRAPPER: ${{ steps.detect.outputs.wrapper }}
+        run: |
+          set -eo pipefail
+          cd "$PROJECT_DIR"
+          if [[ "$WRAPPER" == "true" ]]; then
+            chmod +x ./gradlew
+            ./gradlew build --no-daemon --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+          else
+            gradle build --no-daemon --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
+
+      - name: Show errors on summary page
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Build failed - copy the errors below and send them to Claude"
+            echo '```'
+            grep -E "error:|error\(|What went wrong|Could not|FAILED|Caused by" -A4 "$RUNNER_TEMP/build.log" | head -80 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect jar
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.detect.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          find "$PROJECT_DIR/build/libs" -maxdepth 1 -type f -name "*.jar" \
+            ! -name "*-sources.jar" ! -name "*-dev.jar" ! -name "*-javadoc.jar" \
+            -exec cp {} "$GITHUB_WORKSPACE/dist/" \;
+          if ! ls "$GITHUB_WORKSPACE"/dist/*.jar >/dev/null 2>&1; then
+            echo "::error::Build finished but no jar was produced."
+            exit 1
+          fi
+          ls -lh "$GITHUB_WORKSPACE/dist"
+          {
+            echo "## Build OK"
+            echo "Download the jar from **Artifacts** at the bottom of this page:"
+            ls "$GITHUB_WORKSPACE/dist" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: mod-jar
+          path: dist/*.jar
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 7
